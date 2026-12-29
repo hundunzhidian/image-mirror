@@ -72,8 +72,8 @@ jobs:
         if: steps.check_body.outputs.is_image_format == 'true'
         run: |
           wget -q  https://github.com/AliyunContainerService/image-syncer/releases/download/v1.5.0/image-syncer-v1.5.0-linux-amd64.tar.gz
-          tar zxf image-syncer-v1.5.0-linux-amd64.tar.gz 
-          sudo  apt install dos2unix 
+          tar zxf image-syncer-v1.5.5-linux-amd64.tar.gz 
+          sudo apt-get update && sudo apt-get install -y dos2unix
       - name: start sync
         if: steps.check_body.outputs.is_image_format == 'true'
         id: syncImage
@@ -99,7 +99,7 @@ jobs:
             echo ${TARGET_REGISTRY}/${TARGET_NAMESPACE}/${tagName} >> dockerhub-image.yml;
           done
           cat images.yml
-          ./image-syncer  --auth=./auth.yml --images=./images.yml 
+          ./image-syncer  --auth=./auth.yml --images=./images.yml --os=linux --arch=amd64
       - name: Add Success Issues
         if: ${{ success() && steps.check_body.outputs.is_image_format == 'true' }} 
         uses: actions/github-script@v5
