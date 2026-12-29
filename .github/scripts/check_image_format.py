@@ -1,5 +1,6 @@
-import sys
+import os
 import re
+import sys
 
 def is_image_format(text):
     # Regular expression pattern to match the specified image formats
@@ -13,7 +14,12 @@ def is_image_format(text):
 def main():
     body = sys.argv[1]
     result = is_image_format(body)
-    print(f"::set-output name=is_image_format::{str(result).lower()}")
+    output = f"is_image_format={str(result).lower()}"
+    if "GITHUB_OUTPUT" in os.environ:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+            print(output, file=stream)
+    else:
+        print(output)
 
 if __name__ == "__main__":
     main()

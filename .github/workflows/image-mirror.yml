@@ -33,110 +33,125 @@ jobs:
       - name: Check issue body for image format
         id: check_body
         env:
-          ISSUE_BODY: \${{ github.event.issue.body }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
         run: |
-          python .github/scripts/check_image_format.py "\$ISSUE_BODY"
+          python .github/scripts/check_image_format.py "$ISSUE_BODY"
 
       - name: Add comment if body is not image format
         if: steps.check_body.outputs.is_image_format == 'false'
         uses: peter-evans/create-or-update-comment@v4
         with:
-          issue-number: \${{ github.event.issue.number }}
+          issue-number: ${{ github.event.issue.number }}
           body: |
-            @\${{ github.event.issue.user.login }}
+            @${{ github.event.issue.user.login }}
             !!!请使用标准镜像格式
             1. 镜像要带tag,如nginx,请写为nginx:latest
             2. 标题不重要,issue描述部分,每行一个镜像不要有其他内容,你可以直接更新你的issue
           reactions: hooray
           edit-mode: replace
 
-      - name: Add image-mirror label if body is image format
+      - name: Prepare issue labels for sync
         if: steps.check_body.outputs.is_image_format == 'true'
         uses: actions/github-script@v7
         with:
           script: |
-            await github.rest.issues.addLabels({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              labels: ['image-mirror']
-            })
+            const issue = { ...context.repo, issue_number: context.issue.number }
+            const { data: labels } = await github.rest.issues.addLabels({ ...issue, labels: ['image-mirror'] })
+            if (labels.some(label => label.name === 'succeed')) {
+              await github.rest.issues.removeLabel({ ...issue, name: 'succeed' })
+            }
 
-      - name: Create comment
+      - name: Create progress comment
+        id: progress
         if: steps.check_body.outputs.is_image_format == 'true'
         uses: peter-evans/create-or-update-comment@v4
         with:
-          issue-number: \${{ github.event.issue.number }}
+          issue-number: ${{ github.event.issue.number }}
           body: |
-            Syncing image to TargetRegistry, please wait a moment  
-            [Check the progress](https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }})
+            正在同步镜像，[查看进度](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})。
           reactions: rocket
 
       - name: Prepare tools
         if: steps.check_body.outputs.is_image_format == 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y dos2unix skopeo
+          sudo apt-get install -y skopeo
 
       - name: Start sync
         if: steps.check_body.outputs.is_image_format == 'true'
         id: syncImage
         env:
-          ISSUE_BODY: \${{ github.event.issue.body }}
-          TARGET_REGISTRY_PASSWORD: \${{ secrets.TARGET_REGISTRY_PASSWORD }}
-          TARGET_REGISTRY_USER: \${{ vars.TARGET_REGISTRY_USER || secrets.TARGET_REGISTRY_USER }}
-          TARGET_NAMESPACE: \${{ vars.TARGET_NAMESPACE }}
-          TARGET_REGISTRY: \${{ vars.TARGET_REGISTRY }}
-          SYNC_ARCH: \${{ vars.SYNC_ARCH || 'amd64' }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          TARGET_REGISTRY_PASSWORD: ${{ secrets.TARGET_REGISTRY_PASSWORD }}
+          TARGET_REGISTRY_USER: ${{ vars.TARGET_REGISTRY_USER || secrets.TARGET_REGISTRY_USER }}
+          TARGET_NAMESPACE: ${{ vars.TARGET_NAMESPACE }}
+          TARGET_REGISTRY: ${{ vars.TARGET_REGISTRY }}
+          SYNC_ARCH: ${{ vars.SYNC_ARCH || 'amd64' }}
         run: |
           set -euo pipefail
 
-          if [ -z "${TARGET_REGISTRY:-}" ] \vert{}\vert{} [ -z "${TARGET_NAMESPACE:-}" ] || [ -z "${TARGET_REGISTRY_USER:-}" ] \vert{}\vert{} [ -z "${TARGET_REGISTRY_PASSWORD:-}" ]; then
+          if [[ -z "$TARGET_REGISTRY" || -z "$TARGET_NAMESPACE" || -z "$TARGET_REGISTRY_USER" || -z "$TARGET_REGISTRY_PASSWORD" ]]; then
             echo "Error: 缺少目标仓库配置，请检查 Settings -> Secrets and variables -> Actions 中的 TARGET_REGISTRY、TARGET_NAMESPACE、TARGET_REGISTRY_USER 和 TARGET_REGISTRY_PASSWORD。"
             exit 1
           fi
 
-          printf '%s\n' "\$ISSUE_BODY" > images-init.yml
-          dos2unix images-init.yml
-          sed -i 's/^[ \t]*//g' images-init.yml
-          sed -i 's/[ \t]*\$//g' images-init.yml
-          sed -i '/^[ \t]*\$/d'  images-init.yml
-
+          printf '%s\n' "$ISSUE_BODY" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; /^$/d' > images-init.yml
           : > dockerhub-image.yml
 
           # 登录目标私有镜像仓库
-          printf '%s\n' "\${TARGET_REGISTRY_PASSWORD}" | skopeo login "${TARGET_REGISTRY}" -u "${TARGET_REGISTRY_USER}" --password-stdin
+          printf '%s\n' "$TARGET_REGISTRY_PASSWORD" | skopeo login "$TARGET_REGISTRY" -u "$TARGET_REGISTRY_USER" --password-stdin
 
           # 逐行同步指定架构镜像（剥离阿里云 ACR 个人版不支持的 OCI empty 构建证明清单）
-          while IFS= read -r i || [ -n "\$i" ]; do
-            [ -z "\$i" ] && continue
-            tagName=\$(echo "$i" \vert{} awk -F "/" '{print $NF}')
-            target="\${TARGET_REGISTRY}/${TARGET_NAMESPACE}/${tagName}"
-            echo "\$target" >> dockerhub-image.yml
-            echo "Syncing \${i} -> ${target} (linux/${SYNC_ARCH}) ..."
-            skopeo copy \
+          while IFS= read -r image; do
+            target="$TARGET_REGISTRY/$TARGET_NAMESPACE/${image##*/}"
+            echo "Syncing $image -> $target (linux/$SYNC_ARCH) ..."
+            skopeo --override-os linux --override-arch "$SYNC_ARCH" copy \
               --retry-times 3 \
-              --override-os linux \
-              --override-arch "\${SYNC_ARCH}" \
-              "docker://\${i}" \
-              "docker://\${target}"
+              "docker://$image" "docker://$target"
+            printf '%s\n' "$target" >> dockerhub-image.yml
           done < images-init.yml
+          test -s dockerhub-image.yml
 
-      - name: Add Success Issues
-        if: \${{ success() && steps.check_body.outputs.is_image_format == 'true' }}
+      - name: Report sync result
+        if: ${{ !cancelled() && steps.progress.outputs.comment-id != '' }}
         uses: actions/github-script@v7
+        env:
+          COMMENT_ID: ${{ steps.progress.outputs.comment-id }}
+          SYNC_OUTCOME: ${{ steps.syncImage.outcome }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         with:
           script: |
-            await github.rest.issues.addLabels({
-              issue_number: context.issue.number,
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              labels: ['succeed']
-            })
+            const fs = require('fs')
+            const success = process.env.SYNC_OUTCOME === 'success'
+            const read = path => fs.existsSync(path) ? fs.readFileSync(path, 'utf8').trim() : ''
+            const targets = read('dockerhub-image.yml')
+            const report = [
+              success ? '## 镜像同步成功' : '## 镜像同步失败',
+              `[查看运行日志](${process.env.RUN_URL})`
+            ]
+            if (targets) {
+              const pulls = targets.split('\n').map(image => `docker pull ${image}`).join('\n')
+              report.push('### 已推送镜像（`dockerhub-image.yml`）', '```\n' + targets + '\n```',
+                          '### 拉取命令', '```sh\n' + pulls + '\n```')
+            }
+            if (success) {
+              report.push('### 源镜像（`images-init.yml`）', '```\n' + read('images-init.yml') + '\n```')
+            }
 
-      - name: Build comment body
-        id: get-comment-body
-        if: steps.check_body.outputs.is_image_format == 'true'
-        run: |
-          body="\$(cat script.md 2>/dev/null || true)"
-          dockerhubImage="\$(cat docker
+            const summary = report.join('\n\n')
+            core.info(summary)
+            await core.summary.addRaw(summary).write()
+            const tips = success && read('script.md')
+            if (tips) {
+              report.push('<details><summary>使用说明</summary>', tips, '</details>')
+            }
+            await github.rest.issues.updateComment({
+              ...context.repo,
+              comment_id: Number(process.env.COMMENT_ID),
+              body: report.join('\n\n')
+            })
+            if (success) {
+              await github.rest.issues.addLabels({
+                ...context.repo, issue_number: context.issue.number, labels: ['succeed']
+              })
+            }
